@@ -1,0 +1,8 @@
+name: staff-kpi
+services:
+  staffkpi:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/data
+    restart: always
