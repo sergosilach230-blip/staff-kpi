@@ -10,7 +10,7 @@ SECRET = os.environ["SECRET"].encode()
 USERS = {"owner": os.environ["OWNER_PASSWORD"], "boss": os.environ["BOSS_PASSWORD"]}
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tashkent"))
 SECURE = os.environ.get("INSECURE") != "1"
-COLS = ("staff", "rules", "conf", "events", "months", "tasks", "done")
+COLS = ("staff", "rules", "conf", "events", "months", "tasks", "done", "pages", "traffic")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
 LIFE = 30 * 86400
 lock = threading.Lock()
@@ -45,11 +45,11 @@ def put(col, i, v):
 
 def load(month, staff=None):
     out = {c: {} for c in COLS}
-    for c, i, b in q("SELECT col,id,body FROM docs WHERE col IN('staff','rules','conf') OR month IN(?,'*')", month):
+    for c, i, b in q("SELECT col,id,body FROM docs WHERE col IN('staff','rules','conf','pages','traffic') OR month IN(?,'*')", month):
         out[c][i] = json.loads(b)
-    if staff:  # сотруднику отдаём только его задачи и отметки
+    if staff:  # сотруднику отдаём только его задачи и отметки, а трафик виден всем
         mine = {c: {i: d for i, d in out[c].items() if d.get("staff") == staff} for c in ("tasks", "done")}
-        out = {c: mine.get(c, {}) for c in COLS}
+        out = {c: out[c] if c in ("pages", "traffic") else mine.get(c, {}) for c in COLS}
     return out
 
 
