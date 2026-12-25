@@ -47,9 +47,9 @@ def load(month, staff=None):
     out = {c: {} for c in COLS}
     for c, i, b in q("SELECT col,id,body FROM docs WHERE col IN('staff','rules','conf','pages','traffic') OR month IN(?,'*')", month):
         out[c][i] = json.loads(b)
-    if staff:  # сотруднику отдаём только его задачи и отметки, а трафик виден всем
-        mine = {c: {i: d for i, d in out[c].items() if d.get("staff") == staff} for c in ("tasks", "done")}
-        out = {c: out[c] if c in ("pages", "traffic") else mine.get(c, {}) for c in COLS}
+    if staff:  # сотруднику отдаём только его задачи, отметки, штрафы и бонусы; правила и трафик видны всем, оклады никому
+        mine = {c: {i: d for i, d in out[c].items() if d.get("staff") == staff} for c in ("tasks", "done", "events")}
+        out = {c: out[c] if c in ("pages", "traffic", "rules", "conf") else mine.get(c, {}) for c in COLS}
     return out
 
 
