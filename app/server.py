@@ -19,6 +19,7 @@ db = sqlite3.connect(os.path.join(DATA, "kpi.db"), check_same_thread=False, isol
 db.execute("PRAGMA journal_mode=WAL")
 db.execute("CREATE TABLE IF NOT EXISTS docs(col TEXT, id TEXT, month TEXT, body TEXT, PRIMARY KEY(col,id))")
 db.execute("CREATE TABLE IF NOT EXISTS links(staff TEXT PRIMARY KEY, token TEXT UNIQUE)")
+db.execute("CREATE TABLE IF NOT EXISTS pins(staff TEXT PRIMARY KEY, salt TEXT, hash TEXT)")
 fails = {}
 
 
@@ -51,6 +52,31 @@ def load(month, staff=None):
         mine = {c: {i: d for i, d in out[c].items() if d.get("staff") == staff} for c in ("tasks", "done", "events")}
         out = {c: out[c] if c in ("pages", "traffic", "rules", "conf") else mine.get(c, {}) for c in COLS}
     return out
+
+
+def norm(s):
+    return " ".join(str(s).lower().replace("ё", "е").split())
+
+
+def pin_hash(code, salt):
+    return hashlib.pbkdf2_hmac("sha256", code.encode(), SECRET + salt.encode(), 200000).hex()
+
+
+def team_ok(t):
+    x = (get("conf", "team") or {}).get("token")
+    return isinstance(x, str) and len(x) >= 20 and hmac.compare_digest(x.encode(), str(t).encode())
+
+
+def tries(key, limit, add=False):
+    """Сколько раз ошиблись за 15 минут: True, если лимит исчерпан."""
+    now = time.time()
+    with lock:
+        f = [t for t in fails.get(key, []) if t > now - 900]
+        if add:
+            f.append(now)
+        if f:
+            fails[key] = f
+        return len(f) >= limit
 
 
 def sign(s):
@@ -122,6 +148,8 @@ class H(BaseHTTPRequestHandler):
             return self.page("index.html" if self.who() else "login.html")
         if re.fullmatch(r"/t/[A-Za-z0-9_-]{20,60}", u.path):
             return self.page("index.html")
+        if u.path.startswith("/k/"):
+            return self.page("join.html") if team_ok(u.path[3:]) else self.send(404, "Ссылка не работает. Попросите у руководителя новую.".encode(), "text/plain; charset=utf-8")
         if u.path == "/api/all":
             m = parse_qs(u.query).get("month", [""])[0]
             if not re.fullmatch(r"\d{4}-\d\d", m):
@@ -147,6 +175,8 @@ class H(BaseHTTPRequestHandler):
         p = urlparse(self.path).path
         if p == "/api/login":
             return self.login(str(d.get("password", "")))
+        if p == "/api/join":
+            return self.join(d)
         if p == "/api/logout":
             return self.send(200, {}, extra=[("Set-Cookie", "kpi=; Path=/; Max-Age=0")])
         if self.headers.get("X-Link"):
@@ -165,6 +195,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"e": "staff"})
             if d.get("reset"):
                 q("DELETE FROM links WHERE staff=?", s)
+                q("DELETE FROM pins WHERE staff=?", s)
             q("INSERT OR IGNORE INTO links VALUES(?,?)", s, secrets.token_urlsafe(24))
             return self.send(200, {"token": q("SELECT token FROM links WHERE staff=?", s)[0][0]})
         self.send(404, {"e": "not found"})
@@ -186,6 +217,36 @@ class H(BaseHTTPRequestHandler):
         exp = int(now) + LIFE
         c = f"kpi={u}.{exp}.{sign(f'{u}.{exp}.{USERS[u]}')}; Path=/; Max-Age={LIFE}; HttpOnly; SameSite=Lax" + ("; Secure" if SECURE else "")
         self.send(200, {}, extra=[("Set-Cookie", c)])
+
+    def join(self, d):
+        """Вход по общей ссылке: имя и код из 4 цифр. В первый раз сотрудник придумывает код сам."""
+        ip = "ip:" + (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
+        name, code = norm(d.get("name", "")), str(d.get("code", ""))
+        if not team_ok(d.get("token", "")):
+            return self.send(403, {"e": "link"})
+        if tries(ip, 40):
+            return self.send(429, {"e": "wait"})
+        ids = [i for i, b in q("SELECT id,body FROM docs WHERE col='staff'") for v in [json.loads(b)] if v.get("active") is not False and norm(v.get("name", "")) == name]
+        if len(ids) != 1:
+            tries(ip, 40, True)
+            return self.send(404, {"e": "name"})
+        s = ids[0]
+        pin = q("SELECT salt,hash FROM pins WHERE staff=?", s)
+        if not code:
+            return self.send(200, {"known": bool(pin)})
+        if not re.fullmatch(r"[0-9]{4}", code):
+            return self.send(400, {"e": "code"})
+        if not pin:
+            salt = secrets.token_hex(8)
+            q("INSERT OR IGNORE INTO pins VALUES(?,?,?)", s, salt, pin_hash(code, salt))
+            pin = q("SELECT salt,hash FROM pins WHERE staff=?", s)
+        if tries("pin:" + s, 6):
+            return self.send(429, {"e": "wait"})
+        if not hmac.compare_digest(pin_hash(code, pin[0][0]), pin[0][1]):
+            tries("pin:" + s, 6, True)
+            return self.send(401, {"e": "code"})
+        q("INSERT OR IGNORE INTO links VALUES(?,?)", s, secrets.token_urlsafe(24))
+        self.send(200, {"token": q("SELECT token FROM links WHERE staff=?", s)[0][0]})
 
     def tick(self, d):
         """Сотрудник может только поставить или снять свою отметку, и только за сегодня."""

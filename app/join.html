@@ -1,0 +1,20 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>Мои задачи: вход</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>:root{color-scheme:light dark}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:light-dark(#e7e4df,#171513);color:light-dark(#14110f,#f1ede7);font:16px/1.45 system-ui,sans-serif}form{width:min(360px,calc(100% - 32px));display:grid;gap:14px}h1{margin:0;font-size:34px;line-height:1.05}label{display:grid;gap:6px;font-size:14px}input,button{font:inherit;font-size:17px;min-height:50px;border-radius:8px;padding:8px 14px;width:100%;box-sizing:border-box}input{border:1.5px solid #8a8178;background:light-dark(#fff,#23201d);color:inherit}button{border:0;background:#c8371e;color:#fff;font-weight:600;cursor:pointer}:focus-visible{outline:3px solid #c8371e;outline-offset:2px}p{margin:0}#e{color:light-dark(#b93017,#ff7a5c);font-weight:600;min-height:1.5em}[hidden]{display:none!important}.o{background:none;color:inherit;border:1.5px solid currentColor}</style></head><body>
+<form id="f" novalidate><h1 id="h">Мои задачи</h1>
+<label for="n" id="ln">Ваше имя<input id="n" autocomplete="given-name" autocapitalize="words" maxlength="80"></label>
+<div id="cb" hidden><p id="ct"></p><br><label for="c">Код из 4 цифр<input id="c" inputmode="numeric" autocomplete="off" maxlength="4"></label></div>
+<button id="b">Дальше</button><button type="button" class="o" id="x" hidden>Войти под другим именем</button><p id="e" role="alert"></p></form>
+<script>
+const $=i=>document.getElementById(i),T=location.pathname.slice(3);let step=0,me=null;
+const send=async b=>{const r=await fetch('/api/join',{method:'POST',headers:{'X-App':'kpi'},body:JSON.stringify({token:T,...b})});return[r.status,await r.json()]};
+const reset=()=>{try{localStorage.removeItem('kpd-link')}catch{}me=null;step=0;$('h').textContent='Мои задачи';$('ln').hidden=false;$('cb').hidden=$('x').hidden=true;$('b').textContent='Дальше';$('n').disabled=false;$('e').textContent='';$('c').value='';$('n').focus()};
+$('x').onclick=reset;
+(async()=>{try{const o=JSON.parse(localStorage.getItem('kpd-link')||'null');if(!o)return;const d=new Date,m=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'),r=await fetch('/api/all?month='+m,{headers:{'X-Link':o.t}});if(!r.ok)return reset();me=o;$('h').textContent='Здравствуйте, '+o.n;$('ln').hidden=true;$('b').textContent='Открыть мои задачи';$('x').hidden=false}catch{}})();
+$('f').onsubmit=async v=>{v.preventDefault();$('e').textContent='';if(me)return location.href='/t/'+me.t;
+ const name=$('n').value.trim(),code=$('c').value.trim();if(!name)return $('e').textContent='Напишите своё имя';if(step&&!/^\d{4}$/.test(code))return $('e').textContent='Нужно 4 цифры';
+ $('b').disabled=true;try{const[s,d]=await send(step?{name,code}:{name});
+  if(s===200&&d.token){try{localStorage.setItem('kpd-link',JSON.stringify({t:d.token,n:name}))}catch{}location.href='/t/'+d.token}
+  else if(s===200){step=1;$('n').disabled=true;$('cb').hidden=$('x').hidden=false;$('ct').textContent=d.known?'Введите свой код.':'Вы здесь впервые. Придумайте код и запомните его, чтобы никто не вошёл под вашим именем.';$('b').textContent='Войти';$('c').focus()}
+  else $('e').textContent=s===404?'Такого имени нет. Напишите его так, как вас записал руководитель.':s===429?'Слишком много попыток. Подождите 15 минут.':s===401?'Код не подошёл. Если забыли, попросите руководителя сбросить.':'Ссылка не работает. Попросите новую.'}
+ catch{$('e').textContent='Нет связи. Проверьте интернет.'}$('b').disabled=false}
+</script></body></html>
