@@ -21,6 +21,9 @@ db.execute("CREATE TABLE IF NOT EXISTS docs(col TEXT, id TEXT, month TEXT, body 
 db.execute("CREATE TABLE IF NOT EXISTS links(staff TEXT PRIMARY KEY, token TEXT UNIQUE)")
 db.execute("CREATE TABLE IF NOT EXISTS pins(staff TEXT PRIMARY KEY, salt TEXT, hash TEXT)")
 fails = {}
+actlock = threading.Lock()
+with open(os.path.join(HERE, "index.html"), "rb") as _f:
+    VERSION = hashlib.sha256(_f.read()).hexdigest()[:12]
 
 
 def q(sql, *a):
@@ -44,13 +47,19 @@ def put(col, i, v):
         q("INSERT OR REPLACE INTO docs VALUES(?,?,?,?)", col, i, str(v.get("month", "")), json.dumps(v, ensure_ascii=False))
 
 
+def prev(month):
+    y, m = int(month[:4]), int(month[5:])
+    return f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+
+
 def load(month, staff=None):
     out = {c: {} for c in COLS}
-    for c, i, b in q("SELECT col,id,body FROM docs WHERE col IN('staff','rules','conf','pages','traffic') OR month IN(?,'*')", month):
+    for c, i, b in q("SELECT col,id,body FROM docs WHERE col IN('staff','rules','conf','pages','traffic') OR month=? OR month='*' OR (col IN('tasks','done') AND month=?)", month, prev(month)):
         out[c][i] = json.loads(b)
     if staff:  # сотруднику отдаём только его задачи, отметки, штрафы и бонусы; правила и трафик видны всем, оклады никому
         mine = {c: {i: d for i, d in out[c].items() if d.get("staff") == staff} for c in ("tasks", "done", "events")}
         out = {c: out[c] if c in ("pages", "traffic", "rules", "conf") else mine.get(c, {}) for c in COLS}
+    out["v"] = VERSION
     return out
 
 
@@ -180,9 +189,11 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/logout":
             return self.send(200, {}, extra=[("Set-Cookie", "kpi=; Path=/; Max-Age=0")])
         if self.headers.get("X-Link"):
-            return self.tick(d) if p == "/api/put" else self.send(403, {"e": "no"})
+            return self.act(d) if p == "/api/act" else self.send(403, {"e": "no"})
         if not self.who():
             return self.send(401, {"e": "login"})
+        if p == "/api/act":
+            return self.act(d, admin=True)
         if p == "/api/put":
             c, i, v = d.get("col"), str(d.get("id", "")), d.get("data")
             if c not in COLS or not ID.match(i) or not (v is None or isinstance(v, dict)):
@@ -248,31 +259,48 @@ class H(BaseHTTPRequestHandler):
         q("INSERT OR IGNORE INTO links VALUES(?,?)", s, secrets.token_urlsafe(24))
         self.send(200, {"token": q("SELECT token FROM links WHERE staff=?", s)[0][0]})
 
-    def tick(self, d):
-        """Сотрудник может только поставить или снять свою отметку, и только за сегодня."""
-        s, i = self.employee(), str(d.get("id", ""))
-        if not s:
+    def act(self, d, admin=False):
+        """Начать, пауза, готово, снять отметку. Время всегда ставит сервер, сотрудник его не вводит."""
+        staff = None if admin else self.employee()
+        if not admin and not staff:
             return self.send(401, {"e": "link"})
-        day, tid = today(), i[:-11]
-        t = get("tasks", tid) if d.get("col") == "done" and i.endswith("_" + day) else None
-        if not t or t.get("staff") != s:
+        m, a = re.fullmatch(r"([A-Za-z0-9_-]{1,100})_(\d{4}-\d\d-\d\d)", str(d.get("id", ""))), d.get("act")
+        t = get("tasks", m[1]) if m else None
+        if not t or a not in ("start", "pause", "done", "undo") or (staff and t.get("staff") != staff):
             return self.send(400, {"e": "bad"})
-        v = d.get("data")
-        if v is None:
-            put("done", i, None)
-            return self.send(200, {})
-        a, z = (str(v.get(k, "")) for k in ("from", "to")) if isinstance(v, dict) else ("", "")
-        hm = r"([01]\d|2[0-3]):[0-5]\d"
-        doc = {"task": tid, "staff": s, "date": day, "month": day[:7], "from": a}
-        if not re.fullmatch(hm, a):
-            return self.send(400, {"e": "time"})
-        if v.get("go"):
-            doc["go"] = True
-        elif re.fullmatch(hm, z) and z >= a:
-            doc.update(to=z, at=int(time.time() * 1000))
-        else:
-            return self.send(400, {"e": "time"})
-        put("done", i, doc)
+        key, tid, day, now = m[0], m[1], m[2], int(time.time() * 1000)
+        with actlock:
+            x = get("done", key)
+            fits = t.get("date", "") <= day <= today() if t.get("rep") else day == t.get("date") and day <= today()
+            # повторяющуюся задачу прошлого дня сотрудник может только закончить, но не начать заново
+            if not x and (a in ("pause", "undo") or not fits or (staff and t.get("rep") and day != today())):
+                return self.send(400, {"e": "day"})
+            x = x or {"task": tid, "staff": t["staff"], "date": day, "month": day[:7], "go": True, "seg": []}
+            if "seg" not in x:  # отметки старого вида, где время вписывали руками
+                ms = lambda h: int(datetime.datetime.fromisoformat(f"{day}T{h}").replace(tzinfo=TZ).timestamp() * 1000)
+                x["seg"] = [[ms(x["from"]), None if x.get("go") else ms(x["to"])]] if x.get("from") else []
+                x.pop("from", None)
+                x.pop("to", None)
+            run = next((s for s in x["seg"] if s[1] is None), None)
+            if a == "undo":
+                at = x.get("at")
+                if x.get("go") or (staff and (not at or datetime.datetime.fromtimestamp(at / 1000, TZ).date().isoformat() != today())):
+                    return self.send(400, {"e": "undo"})
+                x["go"] = True
+                x.pop("at", None)
+                x.pop("fix", None)
+                put("done", key, x if x["seg"] else None)
+                return self.send(200, {})
+            if not x.get("go"):
+                return self.send(400, {"e": "finished"})
+            if a == "start" and not run:
+                x["seg"].append([now, None])
+            if a != "start" and run:
+                run[1] = max(now, run[0])
+            if a == "done":
+                x.pop("go")
+                x["at"] = now
+            put("done", key, x)
         self.send(200, {})
 
 
