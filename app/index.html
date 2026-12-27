@@ -76,13 +76,26 @@ window.claude=(()=>{
  const link=(location.pathname.match(/^\/t\/(.+)/)||[])[1]||'',H={'X-App':'kpi',...(link?{'X-Link':link}:{})},L=[];let run=null,again=false,ver;
  const api=async(p,b)=>{const r=await fetch(p,b?{method:'POST',headers:H,body:JSON.stringify(b)}:{headers:H});if(r.status===401&&!link)location.reload();if(!r.ok)throw{code:r.status===400||r.status===401?'invalid_argument':'unavailable',status:r.status};return r.json()};
  const once=async()=>{const m=L.find(l=>l.on&&l.f&&l.f[0]==='month'&&!Array.isArray(l.f[1]))?.f[1];if(!m)return;
-  try{const d=await api('/api/all?month='+m);ver??=d.v;if(ver!==d.v&&!document.querySelector('dialog[open]'))return location.reload();for(const l of [...L])if(l.on){const ds=Object.entries(d[l.c]).filter(([,v])=>!l.f||[].concat(l.f[1]).includes(v[l.f[0]])),j=JSON.stringify(ds);if(j===l.j)continue;l.j=j;l.n({docs:ds.map(([id,v])=>({id,data:()=>v})),size:ds.length,metadata:{fromCache:false}})}}
+  try{const d=await api('/api/all?month='+m);if(ver===undefined)bellStart(d.push);ver??=d.v;if(ver!==d.v&&!document.querySelector('dialog[open]'))return location.reload();for(const l of [...L])if(l.on){const ds=Object.entries(d[l.c]).filter(([,v])=>!l.f||[].concat(l.f[1]).includes(v[l.f[0]])),j=JSON.stringify(ds);if(j===l.j)continue;l.j=j;l.n({docs:ds.map(([id,v])=>({id,data:()=>v})),size:ds.length,metadata:{fromCache:false}})}}
   catch(e){for(const l of L)if(l.on&&(l.j===undefined||e.status===401)){l.e(e);break}}};
  const pull=()=>{if(run){again=true;return run}return run=(async()=>{do{again=false;await once()}while(again);run=null})()};
  setInterval(()=>document.hidden||pull(),10000);document.addEventListener('visibilitychange',()=>document.hidden||pull());
  const q=(c,f)=>({where:(a,o,b)=>q(c,[a,b]),onSnapshot(n,e){const l={c,f,n,e,on:true};L.push(l);setTimeout(pull,0);return()=>{l.on=false;L.splice(L.indexOf(l),1)}}});
  const save=(p,data)=>{const[col,id]=p.split('/');return api('/api/put',{col,id,data}).then(pull)};
- return{link,api,act:(id,act)=>api('/api/act',{id,act}).then(pull),use:async n=>n==='db'?{collection:c=>q(c),doc:p=>({set:v=>save(p,v),delete:()=>save(p,null)})}:n==='user'?{canEdit:async()=>!link}:n==='downloads'&&!link?{save:async({filename,data})=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'text/csv'}));a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),9000)}}:null}})();
+ /* Напоминания на телефон */
+ let key='',bell='load';const say=t=>dispatchEvent(new CustomEvent('kpi-toast',{detail:t})),set=x=>{if(bell!==x){bell=x;dispatchEvent(new Event('kpi-bell'))}},ios=/iPhone|iPad|iPod/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1,can='serviceWorker'in navigator&&'PushManager'in window&&'Notification'in window;
+ const later=()=>{try{return localStorage.getItem('kpi-later')===new Date().toDateString()}catch{return false}},b64=t=>Uint8Array.from(atob((t+'==='.slice((t.length+3)%4)).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+ const sub=async()=>{const g=await navigator.serviceWorker.ready;let x=await g.pushManager.getSubscription();if(!x)x=await g.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(key)});await api('/api/sub',{sub:x.toJSON()});set('on')};
+ const bellStart=async k=>{key=k||'';if(!key)return set('');if(!can)return set(ios?'ios':'no');try{await navigator.serviceWorker.register('/sw.js');if(Notification.permission==='granted')await sub();else set(Notification.permission==='denied'?'denied':'ask')}catch{set('ask')}};
+ const bellHtml=()=>{if(bell===''||bell==='load')return'';if(bell==='on')return'<div class="bar" style="padding-bottom:0"><p class="mut">Напоминания на этом телефоне включены</p><button data-bell="test" style="text-decoration:underline">Проверить</button></div>';if(later())return'';
+  const T={ask:'Сайт напомнит о задачах утром, днём и вечером.',ios:'На iPhone: откройте эту страницу в Safari, нажмите «Поделиться», потом «На экран Домой». Зайдите с новой иконки и включите напоминания.',no:'Этот браузер не умеет присылать напоминания. Откройте эту страницу в Chrome.',denied:'Напоминания запрещены в настройках телефона. Разрешите уведомления для этого сайта и откройте его снова.'}[bell];
+  return'<div class="empty" style="padding:18px"><h2 style="font-size:20px;margin-bottom:6px">Включите напоминания</h2><p>'+T+'</p><br><div>'+(bell==='ask'?'<button class="b" data-bell="on">Включить</button>':bell==='denied'?'':'<button class="b" data-bell="copy">Скопировать ссылку</button>')+'<button class="o" data-bell="later">Позже</button></div></div>'};
+ document.addEventListener('click',async e=>{const b=e.target.closest('[data-bell]');if(!b)return;const a=b.dataset.bell;
+  if(a==='later'){try{localStorage.setItem('kpi-later',new Date().toDateString())}catch{}bell+='';dispatchEvent(new Event('kpi-bell'))}
+  if(a==='copy')navigator.clipboard.writeText(location.href).then(()=>say('Ссылка скопирована'),()=>say('Браузер не дал скопировать'));
+  if(a==='test')api('/api/test',{x:1}).then(r=>say(r.n?'Напоминание отправлено, придёт через несколько секунд':'Не отправилось. Закройте сайт и откройте снова.'),()=>say('Нет связи, попробуйте ещё раз'));
+  if(a==='on'){try{const p=await Notification.requestPermission();if(p!=='granted')return set(p==='denied'?'denied':'ask');await sub();say('Напоминания включены')}catch{say('Не получилось включить. Попробуйте в Chrome или с иконки на экране.')}}});
+ return{link,api,bell:bellHtml,act:(id,act)=>api('/api/act',{id,act}).then(pull),use:async n=>n==='db'?{collection:c=>q(c),doc:p=>({set:v=>save(p,v),delete:()=>save(p,null)})}:n==='user'?{canEdit:async()=>!link}:n==='downloads'&&!link?{save:async({filename,data})=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'text/csv'}));a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),9000)}}:null}})();
 </script>
 <script>
 {
@@ -94,7 +107,7 @@ const nf=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}),num=s=>{const 
 const uid=()=>'x'+Date.now().toString(36)+Math.random().toString(36).slice(2,8),vals=o=>Object.entries(o).map(([id,v])=>({...v,id}));
 const blank=()=>({staff:{},rules:{},events:{},months:{},conf:{},tasks:{},done:{},pages:{},traffic:{}});
 let real=blank(),S=real,demo=false,db=null,state='load',month=thisM(),tab='tasks',day=today(),adm=!claude.link,me='',flt={s:'',k:''},cur=null,dl=null,off=[],tt;
-const conf=()=>({cur:'сум',lim:30,...S.conf.main}),money=n=>nf.format(Math.round(n))+' '+esc(conf().cur);
+const conf=()=>({cur:'сум',lim:30,rem:['10:00','14:00','19:00'],...S.conf.main}),money=n=>nf.format(Math.round(n))+' '+esc(conf().cur);
 
 function toast(t,undo){const e=$('toast');e.textContent=t;e.dataset.on=1;if(undo){const b=document.createElement('button');b.textContent='Вернуть';b.onclick=()=>{undo();delete e.dataset.on;e.hidePopover?.()};e.append(b)}
  try{e.hidePopover();}catch{}($('dlg').open?$('dlg'):document.body).append(e);try{e.showPopover()}catch{}clearTimeout(tt);tt=setTimeout(()=>{delete e.dataset.on;try{e.hidePopover()}catch{}},undo?7000:3000)}
@@ -153,7 +166,7 @@ function draw(){
  if(tab==='log'){const L=vals(S.events).filter(e=>e.month===month&&(!flt.s||e.staff===flt.s)&&(!flt.k||e.kind===flt.k)).sort(byDate);
   V.innerHTML=`<div class="bar"><div class="two" style="flex:1"><select id="fs" aria-label="Сотрудник"><option value="">Все сотрудники</option>${P.map(p=>`<option value="${esc(p.id)}" ${flt.s===p.id?'selected':''}>${esc(p.name)}</option>`).join('')}</select><select id="fk" aria-label="Вид записи"><option value="">Всё</option><option value="fine" ${flt.k==='fine'?'selected':''}>Штрафы</option><option value="bonus" ${flt.k==='bonus'?'selected':''}>Бонусы</option></select></div></div><div class="list">${L.map(e=>evRow(e,1)).join('')||'<p class="note">Записей нет.</p>'}</div>`}
  if(tab==='rules'){const R=vals(S.rules).sort((a,b)=>a.sum-b.sum),sec=(k,t)=>`<div class="bar"><h2>${t}</h2><button class="o" data-a="rule" data-k="${k}">Добавить</button></div><div class="list">${R.filter(r=>r.kind===k).map(r=>`<button class="row ev" data-a="rule" data-id="${esc(r.id)}"><strong>${esc(r.name)}</strong><b class="num">${money(r.sum)}</b></button>`).join('')||'<p class="note">Пока пусто.</p>'}</div>`;
-  V.innerHTML=(R.length?'':`<div class="empty"><h2>Правил ещё нет</h2><p>Можно взять готовый список и поменять суммы под себя.</p><br><div><button class="b" data-a="tpl">Взять готовый список</button></div></div>`)+sec('fine','За что штраф')+sec('bonus','За что бонус')+`<div class="bar"><h2>Настройки</h2><div><button class="o" data-a="logout">Выйти</button><button class="o" data-a="conf">Изменить</button></div></div><div class="list"><p class="note">Валюта: ${esc(conf().cur)}. Предупреждать, если штрафы за месяц больше ${nf.format(conf().lim)}% оклада.</p></div>`}
+  V.innerHTML=(R.length?'':`<div class="empty"><h2>Правил ещё нет</h2><p>Можно взять готовый список и поменять суммы под себя.</p><br><div><button class="b" data-a="tpl">Взять готовый список</button></div></div>`)+sec('fine','За что штраф')+sec('bonus','За что бонус')+`<div class="bar"><h2>Настройки</h2><div><button class="o" data-a="logout">Выйти</button><button class="o" data-a="conf">Изменить</button></div></div><div class="list"><p class="note">Валюта: ${esc(conf().cur)}. Предупреждать, если штрафы за месяц больше ${nf.format(conf().lim)}% оклада. Напоминания: ${esc(conf().rem.filter(Boolean).join(', ')||'выключены')}.</p></div>`}
  if(cur?.type==='card'&&$('dlg').open)card()}
 
 const CH=['Instagram','Facebook','Telegram','TikTok','YouTube','Threads','Яндекс','Google','Сайт'],MT=[['subs','Подписки'],['posts','Посты'],['reviews','Отзывы'],['sales','Продажи']],STS={'':'Не проверено',on:'Работает',gap:'Надо подключить',no:'Не нужно'};
@@ -175,7 +188,7 @@ function tasksView(V){
  const all=items(day),t0=today(),ppl=new Map;if(adm)vals(S.staff).filter(s=>s.active!==false).forEach(s=>ppl.set(s.id,s.name));all.forEach(({t})=>ppl.has(t.staff)||ppl.set(t.staff,S.staff[t.staff]?.name||t.name));
  const names=new Map(ppl);if(!adm)vals(S.tasks).forEach(t=>names.set(t.staff,t.name));
  const L=[...ppl].filter(p=>!adm||!me||p[0]===me).sort((a,b)=>a[1].localeCompare(b[1],'ru')),d=dt(day);
- V.innerHTML=`<div class="bar"><div class="day"><button data-a="dprev" aria-label="День назад">‹</button><span>${day===t0?'Сегодня':DN[d.getDay()]}, ${d.getDate()} ${MG[d.getMonth()]}</span><button data-a="dnext" aria-label="День вперёд">›</button></div><div>${day!==t0?'<button class="o" data-a="dnow">Сегодня</button>':''}${adm&&all.length?'<button class="o" data-a="tcopy">Скопировать задачи</button>':''}</div></div>
+ V.innerHTML=(window.claude?.bell?.()||'')+`<div class="bar"><div class="day"><button data-a="dprev" aria-label="День назад">‹</button><span>${day===t0?'Сегодня':DN[d.getDay()]}, ${d.getDate()} ${MG[d.getMonth()]}</span><button data-a="dnext" aria-label="День вперёд">›</button></div><div>${day!==t0?'<button class="o" data-a="dnow">Сегодня</button>':''}${adm&&all.length?'<button class="o" data-a="tcopy">Скопировать задачи</button>':''}</div></div>
  <div style="padding-bottom:14px" ${adm?'':'hidden'}><select id="fm" aria-label="Чьи задачи"><option value="">Все сотрудники</option>${[...names].sort((a,b)=>a[1].localeCompare(b[1],'ru')).map(([i,n])=>`<option value="${esc(i)}" ${i===me?'selected':''}>${esc(n)}</option>`).join('')}</select></div>`+
  (L.map(([i,n])=>{const T=all.filter(o=>o.t.staff===i),k=T.filter(o=>isD(o.t,o.d)).length,tot=T.reduce((a,o)=>a+mins(mark(o.t,o.d)),0);return`<section class="list who"><div class="wh"><h2>${esc(n)}</h2><span class="num">${T.length?`${tot?`<span class="mut">${dur(tot)} · </span>`:''}<b>${k} из ${T.length}</b>`:'<span class="mut">задач нет</span>'}</span>${T.length?`<span class="trk"><i style="width:${k/T.length*100}%"></i></span>`:''}</div>${T.map(row).join('')}</section>`}).join('')||'<div class="list"><p class="note">На этот день задач нет.</p></div>')}
 
@@ -207,7 +220,7 @@ task(){const t=S.tasks[cur.id];if(t)return form('Задача',fld('tx','Что 
  page(){const p=S.pages[cur.id];form(p?'Страница':'Новая страница',fld('nm','Название',p?.name)+(p?'<button type="button" class="o" data-a="chnew">Добавить свою площадку</button>':''),p?'Убрать':'')},
  chnew(){form('Новая площадка',fld('nm','Название площадки',''))},
  ch(){const c=chans(cur.p).find(x=>x.id===cur.id),m=c.m?.[month]||{};form(c.ch,`<p class="mut">${esc(S.pages[cur.p]?.name)}, ${mName(month)}</p><label for="cs">Состояние<select id="cs">${Object.entries(STS).map(([k,l])=>`<option value="${k}" ${k===(c.st||'')?'selected':''}>${l}</option>`).join('')}</select></label><div class="two">${MT.map(([k,l])=>fld('m_'+k,{subs:'Подписчиков сейчас',posts:'Публикаций за месяц',reviews:'Отзывов сейчас',sales:'Продаж за месяц'}[k],m[k]??'',N)).join('')}</div>`,c.own?'Убрать':'')},
- conf(){form('Настройки',fld('cu','Валюта',conf().cur)+fld('li','Предел штрафов, % от оклада',conf().lim,N))},card};
+ conf(){form('Настройки',fld('cu','Валюта',conf().cur)+fld('li','Предел штрафов, % от оклада',conf().lim,N)+'<div class="gr"><b>Напоминания</b><span class="mut">Пустое поле выключает напоминание.</span></div>'+['Утром: список задач','Днём: кто ещё не начал','Вечером: что осталось и итог дня'].map((l,i)=>fld('rm'+i,l,conf().rem[i],'type="time"')).join(''))},card};
 function open(type,arg={}){cur={type,...arg};F[type]();if(!D.open)D.showModal();D.scrollTop=0;if(type!=='card'){const v=arg.vals;if(v)for(const i in v){const e=$(i);if(e)e.type==='checkbox'?e.checked=v[i]:e.value=v[i]}}}
 const back=()=>{const w=cur?.from;if(w&&S.staff[w])open('card',{id:w});else D.close()};
 D.addEventListener('close',()=>{const t=$('toast'),on=t.parentNode===D&&t.textContent&&t.dataset.on;if(!D.open)cur=null;if(on&&!D.open){document.body.append(t);try{t.showPopover()}catch{}}});D.addEventListener('click',e=>{if(e.target===D&&cur?.type==='card')D.close()});
@@ -231,7 +244,7 @@ if(type==='task'){const o=S.tasks[id],tx=v('tx'),d=o?.rep?o.date:v('td');if(!o&&
  if(type==='rule'){const s=num(v('sum'));if(!v('nm'))return bad('Напишите, за что','nm');if(!(s>0)||!isFinite(s))return bad('Укажите сумму больше нуля','sum');job=()=>put('rules',id||uid(),{name:v('nm'),sum:s,kind:S.rules[id]?.kind||k})}
  if(type==='facts'){const c=calc({...S.staff[id],id}),facts={};for(const g of c.own){const x=num(v('f_'+g.id));if(x==null)continue;if(badN(x))return bad('Нужно число','f_'+g.id);facts[g.id]=x}
   job=()=>put('months',id+'_'+month,{staff:id,month,facts,salary:c.salary,kpiPay:c.kpiPay,goals:c.own.map(({id,n,plan})=>({id,n,plan}))})}
- if(type==='conf'){const l=num(v('li'));if(badN(l))return bad('Предел должен быть числом','li');job=()=>put('conf','main',{cur:v('cu')||'сум',lim:l})}
+ if(type==='conf'){const l=num(v('li'));if(badN(l))return bad('Предел должен быть числом','li');job=()=>put('conf','main',{cur:v('cu')||'сум',lim:l,rem:[0,1,2].map(i=>v('rm'+i).slice(0,5))})}
  btn.disabled=true;ok=await job();btn.disabled=false;if(ok){toast(msg);back()}else bad('Не сохранено. Попробуйте ещё раз.')});
 D.addEventListener('change',e=>{if(e.target.id==='rl'){const r=S.rules[e.target.value];if(r){$('nm').value=r.name;$('sum').value=r.sum}}});
 $('view').addEventListener('change',e=>{if(e.target.id==='fs')flt.s=e.target.value;if(e.target.id==='fk')flt.k=e.target.value;if(e.target.id==='fm'){me=e.target.value;try{localStorage.setItem('kpd-me',me)}catch{}}draw()});
@@ -243,6 +256,7 @@ function sample(){const X=blank(),m=thisM(),t=+today().slice(8);TPL.forEach(([ki
  [[0,'Ответить на все заявки'],[0,'Подтвердить записи на завтра'],[1,'Сделать 15 звонков'],[1,'Обновить таблицу продаж'],[2,'Подготовить рабочее место'],[3,'Сдать отчёт по доставкам']].forEach(([s,text],i)=>{X.tasks['t'+i]={staff:'s'+s,name:X.staff['s'+s].name,text,date:m+'-01',rep:'day',until:'',month:'*',t:i};for(let d=m+'-01';d<=today();d=addD(d,1))if((+d.slice(8)+i*3)%(i===5?3:9)&&!(d===today()&&i%2))X.done['t'+i+'_'+d]={task:'t'+i,staff:'s'+s,date:d,month:m,seg:[[dt(d).getTime()+(9+i)*36e5,dt(d).getTime()+(9+i)*36e5+(25+i*5)*6e4]],at:dt(d).getTime()+(9+i)*36e5+(25+i*5)*6e4}});return X}
 const report=()=>{const s=S.staff[cur.id],c=calc({...s,id:cur.id}),M=n=>nf.format(Math.round(n))+' '+conf().cur;return[s.name+', '+mName(month),'',...c.goals.map(g=>`${g.n}: ${g.fact==null?'не внесено':nf.format(g.fact)} из ${nf.format(g.plan)}`),c.kpi==null?'':'КПД: '+c.kpi+'%','','Оклад: '+M(c.salary),'Премия за КПД: '+M(c.kp),...c.ev.sort(byDate).map(e=>`${e.kind==='fine'?'Штраф':'Бонус'} ${e.date.slice(8)}.${e.date.slice(5,7)}, ${e.name}: ${e.kind==='fine'?'−':'+'}${M(e.sum)}`),'','К выплате: '+M(c.pay)].join('\n').replace(/\n{3,}/g,'\n\n')};
 
+window.claude&&addEventListener('kpi-bell',()=>tab==='tasks'&&!D.open&&draw());addEventListener('kpi-toast',e=>toast(e.detail));
 const busy=new Set,goD=d=>{day=d;month=d.slice(0,7);sub();draw()},goM=n=>{const m=shift(month,n);goD(m===thisM()?today():m+'-01')};
 const A={
  prev(){goM(-1)},next(){goM(1)},dprev(){goD(addD(day,-1))},dnext(){goD(addD(day,1))},dnow(){goD(today())},task(b){open('task',{id:b.dataset.id,d:b.dataset.d})},fix(){open('time',{id:cur.id,day:cur.d})},
@@ -267,7 +281,7 @@ const A={
  async csv(){const q=x=>typeof x==='number'?String(x).replace('.',','):'"'+String(x).replace(/^[=+\-@\t]/,"'$&").replace(/"/g,'""')+'"';
   const R=[['Сотрудник','Должность','КПД, %','Время на задачи, ч','Оклад','Премия за КПД','Бонусы','Штрафы','К выплате'],...people().map(p=>[p.name,p.role||'',p.c.kpi??'',Math.round(p.c.spent/6)/10,p.c.salary,p.c.kp,p.c.bonus,p.c.fine,p.c.pay])];
   try{await dl.save({filename:'KPD_'+month+'.csv',data:'\ufeff'+R.map(r=>r.map(q).join(';')).join('\r\n')})}catch{toast('Файл не сохранён')}}};
-document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b)A[b.dataset.a](b)});
+document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b)A[b.dataset.a]?.(b)});
 
 /* Хранилище */
 let subM='';

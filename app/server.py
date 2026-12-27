@@ -20,6 +20,8 @@ db.execute("PRAGMA journal_mode=WAL")
 db.execute("CREATE TABLE IF NOT EXISTS docs(col TEXT, id TEXT, month TEXT, body TEXT, PRIMARY KEY(col,id))")
 db.execute("CREATE TABLE IF NOT EXISTS links(staff TEXT PRIMARY KEY, token TEXT UNIQUE)")
 db.execute("CREATE TABLE IF NOT EXISTS pins(staff TEXT PRIMARY KEY, salt TEXT, hash TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS subs(endpoint TEXT, who TEXT, body TEXT, PRIMARY KEY(endpoint,who))")
+db.execute("CREATE TABLE IF NOT EXISTS sent(day TEXT, slot TEXT, PRIMARY KEY(day,slot))")
 fails = {}
 actlock = threading.Lock()
 with open(os.path.join(HERE, "index.html"), "rb") as _f:
@@ -59,7 +61,7 @@ def load(month, staff=None):
     if staff:  # сотруднику отдаём только его задачи, отметки, штрафы и бонусы; правила и трафик видны всем, оклады никому
         mine = {c: {i: d for i, d in out[c].items() if d.get("staff") == staff} for c in ("tasks", "done", "events")}
         out = {c: out[c] if c in ("pages", "traffic", "rules", "conf") else mine.get(c, {}) for c in COLS}
-    out["v"] = VERSION
+    out["v"], out["push"] = VERSION, PUBKEY
     return out
 
 
@@ -117,6 +119,131 @@ def backups():
         time.sleep(3600)
 
 
+# --- Напоминания: сайт сам присылает уведомления на телефон (Web Push) ---
+KEYFILE = os.path.join(DATA, "vapid.pem")
+SITE = "https://" + os.environ.get("DOMAIN", "example.com")
+REMIND = ["10:00", "14:00", "19:00"]
+PUBKEY = ""
+
+
+def push_init():
+    """Ключ для уведомлений создаётся один раз и хранится рядом с базой."""
+    global PUBKEY
+    import base64
+    from cryptography.hazmat.primitives import serialization as ser
+    from py_vapid import Vapid
+    if os.path.exists(KEYFILE):
+        v = Vapid.from_file(KEYFILE)
+    else:
+        v = Vapid()
+        v.generate_keys()
+        v.save_key(KEYFILE)
+        os.chmod(KEYFILE, 0o600)
+    PUBKEY = base64.urlsafe_b64encode(v.public_key.public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)).rstrip(b"=").decode()
+
+
+def push_host(url):
+    """Уведомления уходят только на серверы Google, Apple, Mozilla и Microsoft."""
+    u = urlparse(str(url))
+    h = u.hostname or ""
+    return u.scheme == "https" and u.port in (None, 443) and (h in ("fcm.googleapis.com", "updates.push.services.mozilla.com") or h.endswith((".push.apple.com", ".notify.windows.com")))
+
+
+def push(who, title, body, url, tag):
+    from pywebpush import WebPushException, webpush
+    n = 0
+    for ep, sub in q("SELECT endpoint,body FROM subs WHERE who=?", who):
+        try:
+            webpush(json.loads(sub), json.dumps({"title": title, "body": body, "url": url, "tag": tag}, ensure_ascii=False), vapid_private_key=KEYFILE, vapid_claims={"sub": SITE}, ttl=7200, timeout=10)
+            n += 1
+        except WebPushException as e:
+            code = getattr(e.response, "status_code", None)
+            if code in (404, 410):  # человек отключил уведомления или удалил приложение
+                q("DELETE FROM subs WHERE endpoint=?", ep)
+            else:
+                print("push:", code, flush=True)
+        except Exception as e:
+            print("push:", type(e).__name__, flush=True)
+    return n
+
+
+def on_day(t, d):
+    if not t.get("rep"):
+        return t.get("date") == d
+    if d < t.get("date", "") or (t.get("until") and d > t["until"]):
+        return False
+    w = datetime.date.fromisoformat(d).weekday()
+    return {"day": True, "work": w < 5, "six": w < 6, "week": w == datetime.date.fromisoformat(t["date"]).weekday()}.get(t["rep"], False)
+
+
+def day_items(staff, d):
+    """Список на сегодня, как на сайте: задачи дня и незаконченные за прошлые дни. Возвращает [(текст, отметка)]."""
+    a = load(d[:7])
+    T = {i: t for i, t in a["tasks"].items() if t.get("staff") == staff}
+    out = []
+    for i, t in T.items():
+        if not t.get("rep") and t.get("date", "") < d and f"{i}_{t['date']}" not in a["done"]:
+            out.append((t["text"], None))
+    for x in a["done"].values():
+        if x.get("staff") == staff and x.get("go") and x.get("date", "") < d and x.get("task") in T:
+            out.append((T[x["task"]]["text"], x))
+    return out + [(t["text"], a["done"].get(f"{i}_{d}")) for i, t in sorted(T.items(), key=lambda v: v[1].get("t") or 0) if on_day(t, d)]
+
+
+def short(texts, n=3):
+    L = ["• " + (x if len(x) <= 70 else x[:69] + "…") for x in texts[:n]]
+    return "\n".join(L + ([f"и ещё {len(texts) - n}"] if len(texts) > n else []))
+
+
+def remind(slot):
+    """slot: 0 утро, 1 день, 2 вечер."""
+    d, idle, total = today(), [], []
+    links = dict(q("SELECT staff,token FROM links"))
+    staff = sorted(((i, json.loads(b)) for i, b in q("SELECT id,body FROM docs WHERE col='staff'")), key=lambda v: v[1].get("name", ""))
+    for i, s in staff:
+        items = day_items(i, d) if s.get("active") is not False else []
+        if not items:
+            continue
+        name, url = s.get("name", ""), "/t/" + links.get(i, "")
+        left = [t for t, x in items if not x or x.get("go")]
+        running = any(x and x.get("go") and (x.get("seg") is None or any(g[1] is None for g in x["seg"])) for _, x in items)
+        total.append((name, len(items) - len(left), len(items)))
+        if slot == 0 and left:
+            push(i, f"{name}, задач на сегодня: {len(left)}", short(left), url, "day")
+        if slot == 1 and not any(x for _, x in items):
+            idle.append(name)
+            push(i, f"{name}, вы ещё не начали", "Откройте задачи и нажмите «Начать».\n" + short(left, 2), url, "day")
+        if slot == 2 and left:
+            push(i, f"{name}, осталось задач: {len(left)}", ("Время ещё идёт: нажмите «Готово» или «Пауза».\n" if running else "Отметьте, что сделали.\n") + short(left), url, "day")
+    for u in USERS:
+        if slot == 1 and idle:
+            push(u, "Ещё не начали: " + str(len(idle)), ", ".join(idle), "/", "boss")
+        if slot == 2 and total:
+            push(u, f"Итог дня: {sum(x[1] for x in total)} из {sum(x[2] for x in total)}", "\n".join(f"{n}: {a} из {b}" for n, a, b in total), "/", "boss")
+
+
+def rem_times():
+    v = (get("conf", "main") or {}).get("rem")
+    return v if isinstance(v, list) and len(v) == 3 else REMIND
+
+
+def reminders():
+    while True:
+        try:
+            now = datetime.datetime.now(TZ)
+            for k, t in enumerate(rem_times()):
+                if not re.fullmatch(r"\d\d:\d\d", str(t)):
+                    continue
+                late = now.hour * 60 + now.minute - int(t[:2]) * 60 - int(t[3:])
+                # после перезапуска сервера не присылаем то, что опоздало больше чем на 20 минут
+                if 0 <= late < 20 and not q("SELECT 1 FROM sent WHERE day=? AND slot=?", today(), str(k)):
+                    q("INSERT OR IGNORE INTO sent VALUES(?,?)", today(), str(k))
+                    remind(k)
+        except Exception as e:
+            print("remind:", type(e).__name__, e, flush=True)
+        time.sleep(20)
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "kpi"
     sys_version = ""
@@ -135,9 +262,12 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def page(self, name):
+    def page(self, name, app=None):
         with open(os.path.join(HERE, name), "rb") as f:
-            self.send(200, f.read(), "text/html; charset=utf-8")
+            b = f.read()
+        if app is not None:
+            b = b.replace(b"</title>", f'</title><link rel="manifest" href="/m/{app or "app"}.json"><link rel="apple-touch-icon" href="/icon-180.png"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Задачи">'.encode(), 1)
+        self.send(200, b, "text/html; charset=utf-8")
 
     def who(self):
         m = re.search(r"(?:^|;\s*)kpi=([a-z]+)\.(\d+)\.([0-9a-f]{64})", self.headers.get("Cookie", ""))
@@ -154,9 +284,17 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/":
-            return self.page("index.html" if self.who() else "login.html")
+            return self.page("index.html" if self.who() else "login.html", "")
         if re.fullmatch(r"/t/[A-Za-z0-9_-]{20,60}", u.path):
-            return self.page("index.html")
+            return self.page("index.html", u.path[3:])
+        m = re.fullmatch(r"/m/([A-Za-z0-9_-]{3,60})\.json", u.path)
+        if m:
+            start = "/" if m[1] == "app" else "/t/" + m[1]
+            return self.send(200, {"name": "Задачи", "short_name": "Задачи", "id": start, "start_url": start, "scope": "/", "display": "standalone", "background_color": "#e7e4df", "theme_color": "#14110f",
+                                   "icons": [{"src": f"/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png"} for n in (192, 512)]}, "application/manifest+json")
+        if u.path in ("/sw.js", "/icon-180.png", "/icon-192.png", "/icon-512.png"):
+            with open(os.path.join(HERE, u.path[1:]), "rb") as f:
+                return self.send(200, f.read(), "text/javascript; charset=utf-8" if u.path == "/sw.js" else "image/png")
         if u.path.startswith("/k/"):
             return self.page("join.html") if team_ok(u.path[3:]) else self.send(404, "Ссылка не работает. Попросите у руководителя новую.".encode(), "text/plain; charset=utf-8")
         if u.path == "/api/all":
@@ -188,6 +326,8 @@ class H(BaseHTTPRequestHandler):
             return self.join(d)
         if p == "/api/logout":
             return self.send(200, {}, extra=[("Set-Cookie", "kpi=; Path=/; Max-Age=0")])
+        if p in ("/api/sub", "/api/test"):
+            return self.sub(d, p == "/api/test")
         if self.headers.get("X-Link"):
             return self.act(d) if p == "/api/act" else self.send(403, {"e": "no"})
         if not self.who():
@@ -259,6 +399,23 @@ class H(BaseHTTPRequestHandler):
         q("INSERT OR IGNORE INTO links VALUES(?,?)", s, secrets.token_urlsafe(24))
         self.send(200, {"token": q("SELECT token FROM links WHERE staff=?", s)[0][0]})
 
+    def sub(self, d, test):
+        """Включить напоминания на этом телефоне или прислать проверочное."""
+        link = self.headers.get("X-Link")
+        who = self.employee() if link else self.who()
+        if not who:
+            return self.send(401, {"e": "login"})
+        if test:
+            return self.send(200, {"n": push(who, "Напоминания работают", "Так будут приходить сообщения о задачах.", "/t/" + link if link else "/", "test")})
+        x = d.get("sub")
+        k = x.get("keys") if isinstance(x, dict) else None
+        if not isinstance(k, dict) or not push_host(x.get("endpoint")) or not all(re.fullmatch(r"[A-Za-z0-9_=-]{10,200}", str(k.get(n, ""))) for n in ("p256dh", "auth")):
+            return self.send(400, {"e": "sub"})
+        if q("SELECT count(*) FROM subs WHERE who=?", who)[0][0] >= 10:
+            q("DELETE FROM subs WHERE rowid=(SELECT min(rowid) FROM subs WHERE who=?)", who)
+        q("INSERT OR REPLACE INTO subs VALUES(?,?,?)", x["endpoint"], who, json.dumps({"endpoint": x["endpoint"], "keys": {"p256dh": k["p256dh"], "auth": k["auth"]}}))
+        self.send(200, {})
+
     def act(self, d, admin=False):
         """Начать, пауза, готово, снять отметку. Время всегда ставит сервер, сотрудник его не вводит."""
         staff = None if admin else self.employee()
@@ -307,4 +464,9 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     seed()
     threading.Thread(target=backups, daemon=True).start()
+    try:
+        push_init()
+        threading.Thread(target=reminders, daemon=True).start()
+    except Exception as e:  # сайт должен работать, даже если уведомления не завелись
+        print("push off:", type(e).__name__, e, flush=True)
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 8000))), H).serve_forever()
